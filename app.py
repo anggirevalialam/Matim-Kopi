@@ -1,5 +1,5 @@
-import html, json, os
-from datetime import datetime, timedelta, timezone
+import html, json, os, urllib.parse
+from datetime import date, datetime, timedelta, timezone
 from io import BytesIO
 from zoneinfo import ZoneInfo
 import numpy as np
@@ -21,7 +21,10 @@ CRITERIA = {
 }
 ALTS = ["Natural", "Honey", "Full Wash"]
 DEFAULT_AHP = np.array([[1, .5, 2, 4], [2, 1, 3, 5], [.5, 1/3, 1, 3], [.25, .2, 1/3, 1]], float)
-PAGES = ["Dashboard", "Analisis Cuaca", "Input Batch Kopi", "Analisis Keputusan", "Hasil & Riwayat", "Pengaturan"]
+PAGES = ["Dashboard", "Analisis Cuaca", "Input Batch Kopi", "Analisis Keputusan", "Buyer & Tempo", "Hasil & Riwayat", "Pengaturan"]
+AHP_PAIRS = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)]
+AHP_CELLS = {"01": "D7", "02": "E7", "03": "F7", "12": "E8", "13": "F8", "23": "F9"}  # sel input matriks AHP di Excel
+TX_FILE = "matim_buyers.json"
 APPROVALS = ["Belum disetujui", "Disetujui Pak Asep", "Ditolak / perlu revisi"]
 MONTHS = ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober", "November", "Desember"]
 
@@ -88,6 +91,77 @@ def update_batch(row, patch):
         if r.get("created_at") == row.get("created_at"):
             r.update(patch)
     write_local(data)
+
+
+# ------------------------------------------------------------------ transaksi buyer (tempo)
+def tx_records():
+    client = db()
+    if client:
+        try:
+            return client.table("buyer_transactions").select("*").order("created_at", desc=True).execute().data or [], "Supabase online"
+        except Exception:
+            pass
+    try:
+        with open(TX_FILE, encoding="utf-8") as f:
+            return json.load(f), "Lokal (uji coba)"
+    except Exception:
+        return [], "Lokal (uji coba)"
+
+
+def _tx_write_local(data):
+    with open(TX_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, default=str, indent=2)
+
+
+def tx_save(row):
+    client = db()
+    if client:
+        try:
+            client.table("buyer_transactions").insert(row).execute(); return
+        except Exception:
+            pass
+    data, _ = tx_records(); data.insert(0, row); _tx_write_local(data)
+
+
+def tx_update(row, patch):
+    client = db()
+    if client and row.get("id") is not None:
+        try:
+            client.table("buyer_transactions").update(patch).eq("id", row["id"]).execute(); return
+        except Exception:
+            pass
+    data, _ = tx_records()
+    for r in data:
+        if r.get("kode") == row.get("kode"):
+            r.update(patch)
+    _tx_write_local(data)
+
+
+def tx_due(x):
+    try:
+        return date.fromisoformat(str(x.get("due_date"))[:10])
+    except Exception:
+        return None
+
+
+def tx_sisa(x):
+    return max(float(x.get("amount") or 0) - float(x.get("paid") or 0), 0)
+
+
+def tx_status(x):
+    if tx_sisa(x) <= 0: return "Lunas"
+    d = tx_due(x)
+    if d and d < today(): return "Terlambat"
+    return "Dibayar sebagian" if float(x.get("paid") or 0) > 0 else "Belum lunas"
+
+
+def wa_link(x):
+    n = "".join(ch for ch in str(x.get("wa") or "") if ch.isdigit())
+    if not n: return None
+    n = "62" + n[1:] if n.startswith("0") else n
+    msg = (f"Halo {x.get('buyer')}, mengingatkan pembayaran transaksi {x.get('kode')} sebesar Rp {num(tx_sisa(x))}, "
+           f"jatuh tempo {x.get('due_date')}. Terima kasih. - MATIM Coffee")
+    return f"https://wa.me/{n}?text={urllib.parse.quote(msg)}"
 
 
 # ------------------------------------------------------------------ AHP, TOPSIS
@@ -174,7 +248,7 @@ def weather_alerts(w):
 
 
 # ------------------------------------------------------------------ ekspor Excel & CSV buyer
-def build_excel(tpl, rows, src):
+def build_excel(tpl, rows, src, tx=None):
     """Isi workbook SPK dari data aplikasi. Rumus asli Excel tetap utuh dan dihitung ulang saat file dibuka."""
     import openpyxl
     wb = openpyxl.load_workbook(BytesIO(tpl))
@@ -183,7 +257,7 @@ def build_excel(tpl, rows, src):
     code = src.get("batch_code", "")
 
     ws = wb["AHP"]  # bobot AHP (segitiga atas matriks)
-    for key, cell in {"01": "D7", "02": "E7", "03": "F7", "12": "E8", "13": "F8", "23": "F9"}.items():
+    for key, cell in AHP_CELLS.items():
         if key in (res.get("ahp") or {}):
             ws[cell] = res["ahp"][key]
 
@@ -234,6 +308,16 @@ def build_excel(tpl, rows, src):
                                     ("Rekomendasi sistem (TOPSIS)", res.get("best") or "—"), ("Status persetujuan", res.get("approval", APPROVALS[0])),
                                     ("Diekspor pada", today().strftime("%d-%m-%Y"))]):
         ws[f"A{27 + n}"], ws[f"D{27 + n}"] = lab, val
+    if tx:  # sheet transaksi buyer (tempo)
+        from openpyxl.styles import Font
+        if "BUYER_TEMPO" in wb.sheetnames: del wb["BUYER_TEMPO"]
+        bt = wb.create_sheet("BUYER_TEMPO")
+        bt.append(["Kode transaksi", "Buyer", "No. WhatsApp", "Kode batch", "Berat (kg)", "Tanggal transaksi", "Tempo (hari)", "Jatuh tempo", "Total (Rp)", "Dibayar (Rp)", "Sisa (Rp)", "Status", "Catatan"])
+        for c in bt[1]: c.font = Font(bold=True)
+        for n, x in enumerate(tx, start=2):
+            bt.append([x.get("kode"), x.get("buyer"), x.get("wa"), x.get("batch_code"), x.get("kg"), x.get("trx_date"), x.get("tempo_days"), x.get("due_date"),
+                       x.get("amount"), x.get("paid"), f"=I{n}-J{n}", tx_status(x), x.get("note")])
+        for col, wd in zip("ABCDEFGHIJKLM", [20, 22, 16, 12, 10, 16, 12, 14, 14, 14, 14, 16, 30]): bt.column_dimensions[col].width = wd
     wb.calculation.fullCalcOnLoad = True
     out = BytesIO(); wb.save(out)
     return out.getvalue()
@@ -442,6 +526,19 @@ def page_dashboard():
             st.write("Belum ada keputusan tersimpan.")
         st.button("Buka Keputusan yang Diambil", on_click=go, args=("Hasil & Riwayat",), key="b_open")
 
+    txs, _ = tx_records()
+    due_soon = sorted([x for x in txs if tx_sisa(x) > 0 and tx_due(x) and (tx_due(x) - today()).days <= 7], key=lambda x: tx_due(x))
+    with card("tempo"):
+        ctitle("Pengingat pembayaran buyer", "Tagihan tempo yang terlambat atau jatuh tempo dalam 7 hari.")
+        if due_soon:
+            for x in due_soon[:3]:
+                late = tx_due(x) < today()
+                alert_box("critical" if late else "high", f"{x.get('buyer')} · {x.get('kode')}",
+                          f"Sisa Rp {num(tx_sisa(x))} · jatuh tempo {x.get('due_date')}" + (" (terlambat)" if late else ""), "Kirim pengingat lewat tombol WhatsApp di menu Buyer & Tempo.")
+        else:
+            st.write("Tidak ada tagihan buyer yang mendekati jatuh tempo.")
+        st.button("Buka Buyer & Tempo", on_click=go, args=("Buyer & Tempo",), key="b_tempo")
+
     with card("warn"):
         ctitle("Peringatan operasional batch")
         msgs = []
@@ -512,7 +609,7 @@ def page_input():
         a, b, c = st.columns(3); fermh = a.number_input("Fermentasi (jam)", 0., 10000., 0.); dryd = b.number_input("Pengeringan (hari)", 0., 365., 0.); washh = c.number_input("Pencucian (jam)", 0., 10000., 0.)
         a, b = st.columns(2); hull = a.number_input("Hulling (jam)", 0., 10000., 0.); sortt = b.number_input("Sortasi (jam)", 0., 10000., 0.)
         sec("07", "Data Buyer")
-        a, b = st.columns(2); buyer_name = a.text_input("Nama buyer"); buyer_code = b.text_input("Kode pembayaran / pesanan buyer")
+        a, b = st.columns(2); buyer_name = a.text_input("Nama buyer"); buyer_code = b.text_input("Kode transaksi buyer (opsional)")
         buyer_fit = st.select_slider("Kesesuaian mutu dengan permintaan buyer (1–5)", [1, 2, 3, 4, 5], value=3)
         actual = st.checkbox("Data ini adalah data aktual (bukan simulasi)")
         sec("", "Skor alternatif TOPSIS (1–5)")
@@ -543,9 +640,29 @@ def page_input():
                 st.error(f"Gagal menyimpan batch: {e}")
 
 
+def apply_excel(data):
+    """Baca angka AHP dan skor dari Excel yang diunggah, lalu terapkan ke aplikasi."""
+    try:
+        import openpyxl
+        wb = openpyxl.load_workbook(BytesIO(data), data_only=True)
+        for key, cell in AHP_CELLS.items():
+            v = wb["AHP"][cell].value
+            if isinstance(v, (int, float)): st.session_state[f"m{key}"] = float(min(9, max(.111, v)))
+        sc = [[wb["PENILAIAN ALTERNATIF"][f"{c}{13 + i}"].value for c in "CDEF"] for i in range(3)]
+        if all(isinstance(x, (int, float)) for r_ in sc for x in r_): st.session_state["excel_scores"] = sc
+        st.session_state["excel_msg"] = "Angka dari Excel diterapkan. Pilih sumber skor 'Dari Excel (diunggah)' lalu hitung."
+    except Exception as e:
+        st.session_state["excel_msg"] = f"Excel tidak dapat dibaca: {e}"
+
+
 def page_decision():
     head("ANALISIS KEPUTUSAN", "Analisis Keputusan AHP–TOPSIS", "AHP menentukan bobot empat kriteria. TOPSIS menghitung peringkat tiga alternatif.")
     keys = list(CRITERIA)
+    with card("xl"):
+        ctitle("Ambil angka dari Excel", "Ubah angka di Excel (sel kuning), unggah di sini, dan angkanya ikut berubah di web.")
+        up = st.file_uploader("Unggah SPK_MATIM_Coffee_AHP_TOPSIS.xlsx", type="xlsx", key="xl_up")
+        if up: st.button("Terapkan angka dari Excel", on_click=apply_excel, args=(up.getvalue(),), key="xl_apply")
+        if st.session_state.get("excel_msg"): st.info(st.session_state.pop("excel_msg"))
     with card("ahp"):
         ctitle("Matriks perbandingan AHP")
         M = DEFAULT_AHP.copy()
@@ -560,18 +677,23 @@ def page_decision():
         if cr > .1:
             st.error("CR > 0,10. Perbaiki matriks AHP sebelum menghitung ranking.")
 
+    sources = [("Simulasi contoh", None)]
+    if st.session_state.get("excel_scores"): sources.append(("Dari Excel (diunggah)", "excel"))
+    sources += [(f"{r['batch_code']} · {r.get('date')}", r) for r in rows]
     with card("alt"):
         ctitle("Penilaian alternatif")
-        labels = ["Simulasi contoh"] + [f"{r['batch_code']} · {r.get('date')}" for r in rows]
+        labels = [x[0] for x in sources]
         selected = st.selectbox("Sumber skor", labels)
-        sel = labels.index(selected)
-        if sel == 0:
+        src = sources[labels.index(selected)][1]
+        if src is None:
             initial = pd.DataFrame([[2, 2, 5, 4], [3, 3, 4, 4], [4, 4, 2, 3]], index=ALTS, columns=keys)
+        elif src == "excel":
+            initial = pd.DataFrame(st.session_state["excel_scores"], index=ALTS, columns=keys)
         else:
-            initial = scores_df(rows[sel - 1])
+            initial = scores_df(src)
             if initial is None:
                 initial = pd.DataFrame(np.nan, index=ALTS, columns=keys)
-        edited = st.data_editor(initial, width="stretch",
+        edited = st.data_editor(initial, width="stretch", key=f"ed_{selected}",
                                 column_config={k: st.column_config.NumberColumn(k, min_value=1, max_value=5, step=1, required=True) for k in keys})
         if st.button("Hitung Peringkat Alternatif", type="primary"):
             if cr > .1:
@@ -584,22 +706,82 @@ def page_decision():
                 st.session_state["score_source"] = selected
                 st.session_state["weights"] = [float(x) for x in w]
                 st.session_state["cr"] = float(cr)
+                st.session_state["scores_used"] = {alt: {k: int(edited.loc[alt, k]) for k in keys} for alt in ALTS}
+                st.session_state["ahp_used"] = {f"{i}{j}": float(M[i, j]) for i, j in AHP_PAIRS}
 
     if st.session_state.get("ranking") and st.session_state.get("score_source") == selected:
         ranking = st.session_state["ranking"]
         with card("res"):
-            is_sim = sel == 0 or "simulasi" in str(rows[sel - 1].get("validation_status", "")).lower()
+            is_sim = not isinstance(src, dict) or "simulasi" in str(src.get("validation_status", "")).lower()
             ctitle("Peringkat alternatif", "", ("sim", "DATA SIMULASI") if is_sim else None)
             body = "".join(f"<tr><td>#{x['Ranking']}</td><td>{E(x['Alternatif'])}</td><td>{num(x['Ci'], 4)}</td><td>{num(x['D+'], 4)}</td><td>{num(x['D-'], 4)}</td></tr>" for x in ranking)
             H(f'<table class="rt"><tr><th>Ranking</th><th>Alternatif</th><th>Ci</th><th>D+</th><th>D−</th></tr>{body}</table>')
             st.success(f"Alternatif peringkat pertama: {ranking[0]['Alternatif']}")
             st.caption("Hasil berdasarkan skor yang dimasukkan. Data simulasi wajib divalidasi bersama Pak Asep.")
-            if sel > 0 and st.button("Simpan sebagai rekomendasi batch"):
-                update_batch(rows[sel - 1], {"result": {"best": ranking[0]["Alternatif"], "ci": ranking[0]["Ci"], "ranking": ranking,
-                                                        "weights": st.session_state["weights"], "cr": st.session_state["cr"],
-                                                        "final": ranking[0]["Alternatif"], "approval": APPROVALS[0],
-                                                        "ahp": {f"{i}{j}": float(M[i, j]) for i, j in [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)]}}})
-                st.success("Rekomendasi tersimpan. Buka Hasil & Riwayat untuk persetujuan Pak Asep.")
+            if rows:
+                tl = [f"{r['batch_code']} · {r.get('date')}" for r in rows]
+                default = rows.index(src) if isinstance(src, dict) else 0
+                target = st.selectbox("Simpan ke batch", tl, index=default)
+                st.caption("Skor dan matriks AHP yang tampil di sini ikut disimpan ke batch, sehingga Excel yang diunduh berisi angka yang sama.")
+                if st.button("Simpan sebagai rekomendasi batch"):
+                    update_batch(rows[tl.index(target)], {"scores": st.session_state["scores_used"],
+                                 "result": {"best": ranking[0]["Alternatif"], "ci": ranking[0]["Ci"], "ranking": ranking, "weights": st.session_state["weights"],
+                                            "cr": st.session_state["cr"], "final": ranking[0]["Alternatif"], "approval": APPROVALS[0], "ahp": st.session_state["ahp_used"]}})
+                    st.success("Rekomendasi, skor, dan matriks AHP tersimpan. Buka Hasil & Riwayat untuk persetujuan Pak Asep.")
+            else:
+                st.caption("Simpan minimal satu batch di Input Batch Kopi untuk menyimpan rekomendasi.")
+
+
+def page_buyer():
+    head("BUYER & TEMPO", "Catatan Buyer dan Pembayaran Tempo", "Catat siapa pembelinya, berapa tagihannya, dan kapan jatuh tempo, jadi tidak perlu mencari di WhatsApp.")
+    txs, store = tx_records()
+    open_tx = [x for x in txs if tx_sisa(x) > 0]
+    grid([("Total piutang (Rp)", num(sum(tx_sisa(x) for x in open_tx))), ("Transaksi belum lunas", num(len(open_tx))),
+          ("Jatuh tempo ≤ 7 hari", num(sum(1 for x in open_tx if tx_due(x) and 0 <= (tx_due(x) - today()).days <= 7))),
+          ("Terlambat", num(sum(1 for x in open_tx if tx_status(x) == "Terlambat")))], "stat")
+    with card("txform"):
+        ctitle("Tambah transaksi buyer")
+        known = sorted({x.get("buyer") for x in txs if x.get("buyer")})
+        if known: st.caption("Buyer tersimpan: " + ", ".join(known))
+        with st.form("tx", clear_on_submit=True):
+            a, b = st.columns(2); buyer = a.text_input("Nama buyer *"); wa = b.text_input("No. WhatsApp buyer", placeholder="0812xxxxxxx")
+            a, b = st.columns(2)
+            kode = a.text_input("Kode transaksi", value=f"TRX-{today():%Y%m%d}-{len(txs) + 1:02d}")
+            batch = b.selectbox("Kode batch terkait", ["—"] + [r["batch_code"] for r in rows])
+            a, b, c = st.columns(3); kg = a.number_input("Berat (kg)", 0., 100000., 0.); amount = b.number_input("Total tagihan (Rp) *", 0, 10_000_000_000, 0, 10000); tempo = c.number_input("Tempo (hari)", 0, 365, 30)
+            trx_date = st.date_input("Tanggal transaksi", today())
+            note = st.text_input("Catatan (mis. kesepakatan harga, permintaan buyer)")
+            ok = st.form_submit_button("Simpan transaksi", type="primary", width="stretch")
+        if ok:
+            if not buyer.strip() or amount <= 0:
+                st.error("Nama buyer dan total tagihan wajib diisi.")
+            elif any(x.get("kode") == kode.strip() for x in txs):
+                st.error("Kode transaksi sudah dipakai. Ganti kodenya.")
+            else:
+                tx_save({"kode": kode.strip(), "buyer": buyer.strip(), "wa": wa.strip(), "batch_code": None if batch == "—" else batch, "kg": kg,
+                         "amount": amount, "paid": 0, "tempo_days": tempo, "trx_date": str(trx_date), "due_date": str(trx_date + timedelta(days=int(tempo))),
+                         "note": note, "created_at": datetime.now(timezone.utc).isoformat()})
+                st.success("Transaksi tersimpan."); st.rerun()
+    if not txs:
+        empty("Belum ada transaksi buyer.")
+    else:
+        st.download_button("Unduh semua transaksi buyer (CSV)", pd.DataFrame([{**x, "status": tx_status(x), "sisa": tx_sisa(x)} for x in txs]).drop(columns=["id"], errors="ignore").to_csv(index=False).encode("utf-8-sig"),
+                           file_name=f"transaksi_buyer_{today():%Y%m%d}.csv", mime="text/csv")
+        order = {"Terlambat": 0, "Belum lunas": 1, "Dibayar sebagian": 1, "Lunas": 2}
+        for i, x in enumerate(sorted(txs, key=lambda x: (order[tx_status(x)], str(x.get("due_date"))))):
+            stt = tx_status(x)
+            with card(f"tx{i}"):
+                ctitle(f"{x.get('buyer')} · {x.get('kode')}", f"Batch {x.get('batch_code') or '—'} · {num(x.get('kg') or 0, 1)} kg · transaksi {x.get('trx_date')}",
+                       ("ok", stt.upper()) if stt == "Lunas" else ("sim", stt.upper()))
+                H(f'<div class="rec">Total Rp {num(x.get("amount") or 0)} · dibayar Rp {num(x.get("paid") or 0)} · sisa Rp {num(tx_sisa(x))}</div>'
+                  f'<div class="rec">Jatuh tempo: {E(x.get("due_date"))} (tempo {E(x.get("tempo_days"))} hari)</div>' + (f'<div class="rec">Catatan: {E(x.get("note"))}</div>' if x.get("note") else ""))
+                a, b = st.columns(2)
+                paid = a.number_input("Total sudah dibayar (Rp)", 0, 10_000_000_000, int(x.get("paid") or 0), 10000, key=f"paid{i}")
+                if a.button("Simpan pembayaran", key=f"pay{i}"):
+                    tx_update(x, {"paid": paid}); st.rerun()
+                link = wa_link(x)
+                if link and stt != "Lunas": b.link_button("Kirim pengingat via WhatsApp", link)
+    st.caption(f"Penyimpanan: {store}. Di hosting gratis, file lokal bisa hilang saat aplikasi restart; pakai Supabase agar permanen.")
 
 
 def page_history():
@@ -619,12 +801,12 @@ def page_history():
                 labels = [f"{r['batch_code']} · {r.get('date')} · {r['result'].get('approval', APPROVALS[0])}" for r in withres]
                 pick = st.selectbox("Batch sumber keputusan untuk Excel", labels)
                 if tpl:
-                    st.download_button("Unduh Excel SPK (terisi keputusan Pak Asep)", build_excel(tpl, rows, withres[labels.index(pick)]),
+                    st.download_button("Unduh Excel SPK (terisi keputusan Pak Asep)", build_excel(tpl, rows, withres[labels.index(pick)], tx_records()[0]),
                                        file_name=f"SPK_MATIM_Coffee_{today():%Y%m%d}.xlsx",
                                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary")
             else:
                 st.caption("Excel bisa diunduh setelah ada rekomendasi tersimpan (Analisis Keputusan → Simpan sebagai rekomendasi batch).")
-            st.download_button("Unduh kode pembayaran buyer (CSV)", buyer_csv(rows), file_name=f"kode_buyer_{today():%Y%m%d}.csv", mime="text/csv")
+            st.download_button("Unduh data buyer per batch (CSV)", buyer_csv(rows), file_name=f"kode_buyer_{today():%Y%m%d}.csv", mime="text/csv")
     for i, r in enumerate(rows):
         res = r.get("result") or {}
         with card(f"hist{i}"):
@@ -661,4 +843,4 @@ def page_settings():
 
 
 {"Dashboard": page_dashboard, "Analisis Cuaca": page_weather, "Input Batch Kopi": page_input,
- "Analisis Keputusan": page_decision, "Hasil & Riwayat": page_history, "Pengaturan": page_settings}[page]()
+ "Analisis Keputusan": page_decision, "Buyer & Tempo": page_buyer, "Hasil & Riwayat": page_history, "Pengaturan": page_settings}[page]()
