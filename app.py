@@ -1,5 +1,6 @@
-import html, json
-from datetime import datetime, timezone
+import html, json, os
+from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
@@ -10,6 +11,7 @@ st.set_page_config(page_title="MATIM Coffee", page_icon="☕", layout="centered"
 
 # ------------------------------------------------------------------ konstanta
 LAT, LON = -6.8837749, 107.7737657
+TEMPLATE_XLSX = "SPK_MATIM_Coffee_AHP_TOPSIS.xlsx"  # taruh file Excel ini sejajar dengan app.py
 ADDRESS = "Dusun Haur Kuning, RT.04/RW.08, Nanggerang, Kec. Sukasari, Kabupaten Sumedang, Jawa Barat 45366."
 CRITERIA = {
     "K1": ("Cuaca & Curah Hujan", "benefit"),
@@ -169,6 +171,82 @@ def weather_alerts(w):
     if not out:
         out.append(("normal", "Aktivitas normal", "Tidak ada pemicu cuaca dari ambang aplikasi.", "Lanjutkan jadwal penjemuran seperti biasa."))
     return out
+
+
+# ------------------------------------------------------------------ ekspor Excel & CSV buyer
+def build_excel(tpl, rows, src):
+    """Isi workbook SPK dari data aplikasi. Rumus asli Excel tetap utuh dan dihitung ulang saat file dibuka."""
+    import openpyxl
+    wb = openpyxl.load_workbook(BytesIO(tpl))
+    res = src.get("result") or {}
+    approved = res.get("approval") == APPROVALS[1]
+    code = src.get("batch_code", "")
+
+    ws = wb["AHP"]  # bobot AHP (segitiga atas matriks)
+    for key, cell in {"01": "D7", "02": "E7", "03": "F7", "12": "E8", "13": "F8", "23": "F9"}.items():
+        if key in (res.get("ahp") or {}):
+            ws[cell] = res["ahp"][key]
+
+    ws = wb["PENILAIAN ALTERNATIF"]  # skor + status + alasan
+    sc = src.get("scores") or {}
+    for a, alt in enumerate(ALTS):
+        for k, col in zip(CRITERIA, "CDEF"):
+            if alt in sc:
+                ws[f"{col}{13 + a}"] = sc[alt][k]
+        ws[f"G{13 + a}"] = "Penilaian Pak Asep" if approved else "SIMULASI (belum disetujui Pak Asep)"
+        if approved:
+            for ki in range(4):
+                ws[f"D{20 + a * 4 + ki}"] = f"Dinilai Pak Asep melalui aplikasi MATIM Coffee (batch {code})"
+
+    d = wb["DATA DBMS"]  # tabel T1-T5 (maksimal 6 batch terbaru, sesuai rentang rumus di template)
+    batches = list(reversed(rows[:6]))
+    for i in range(6):
+        r2, r1, r3, r4, r5 = 32 + i, 43 + i, 54 + i, 66 + i, 77 + i
+        if i < len(batches):
+            b = batches[i]
+            ops = b.get("operations") or {}
+            cost, wt, rm, q, pr = (ops.get(x) or {} for x in ("cost", "weather", "raw_material", "quality", "process"))
+            by, rs = b.get("buyer") or {}, b.get("result") or {}
+            method = rs.get("final") or rs.get("best") or None
+            status = "Data nyata" if b.get("validation_status") == "Data aktual" else "SIMULASI"
+            try:
+                start = datetime.strptime(str(b.get("date"))[:10], "%Y-%m-%d")
+            except Exception:
+                start = None
+            end = start + timedelta(days=float(pr.get("drying_days") or 0)) if start else None
+            d[f"A{r2}"], d[f"B{r2}"], d[f"C{r2}"] = b.get("batch_code"), method, rm.get("weight_kg")
+            d[f"D{r2}"] = float(cost.get("water") or 0) + float(cost.get("energy") or 0) + float(cost.get("other") or 0)
+            d[f"E{r2}"], d[f"H{r2}"] = cost.get("labor"), status
+            d[f"C{r1}"], d[f"D{r1}"], d[f"E{r1}"], d[f"F{r1}"], d[f"G{r1}"], d[f"H{r1}"] = start, wt.get("condition"), wt.get("rainfall"), wt.get("humidity"), wt.get("temperature"), status
+            d[f"C{r3}"], d[f"D{r3}"], d[f"F{r3}"] = start, end, status
+            d[f"C{r4}"], d[f"D{r4}"], d[f"F{r4}"] = q.get("moisture"), q.get("defect"), status
+            note = " | ".join(x for x in [f"Kode buyer: {by['code']}" if by.get("code") else "", b.get("note") or ""] if x)
+            d[f"C{r5}"], d[f"D{r5}"], d[f"E{r5}"], d[f"F{r5}"] = by.get("name"), by.get("fit"), note, status
+        else:
+            for ref in (f"A{r2}", f"B{r2}", f"C{r2}", f"D{r2}", f"E{r2}", f"H{r2}", f"C{r1}", f"D{r1}", f"E{r1}", f"F{r1}", f"G{r1}", f"H{r1}",
+                        f"C{r3}", f"D{r3}", f"F{r3}", f"C{r4}", f"D{r4}", f"F{r4}", f"C{r5}", f"D{r5}", f"E{r5}", f"F{r5}"):
+                d[ref] = None
+
+    ws = wb["DASHBOARD"]  # keputusan akhir Pak Asep
+    from openpyxl.styles import Font
+    ws["A26"] = "KEPUTUSAN AKHIR PAK ASEP (dari aplikasi)"; ws["A26"].font = Font(bold=True)
+    for n, (lab, val) in enumerate([("Batch sumber", code), ("Metode keputusan akhir", res.get("final") or res.get("best") or "—"),
+                                    ("Rekomendasi sistem (TOPSIS)", res.get("best") or "—"), ("Status persetujuan", res.get("approval", APPROVALS[0])),
+                                    ("Diekspor pada", today().strftime("%d-%m-%Y"))]):
+        ws[f"A{27 + n}"], ws[f"D{27 + n}"] = lab, val
+    wb.calculation.fullCalcOnLoad = True
+    out = BytesIO(); wb.save(out)
+    return out.getvalue()
+
+
+def buyer_csv(rows):
+    data = []
+    for r in rows:
+        by, rs, cost, rm = r.get("buyer") or {}, r.get("result") or {}, (r.get("operations") or {}).get("cost") or {}, (r.get("operations") or {}).get("raw_material") or {}
+        data.append({"Kode batch": r.get("batch_code"), "Tanggal": r.get("date"), "Nama buyer": by.get("name", ""), "Kode pembayaran / pesanan buyer": by.get("code", ""),
+                     "Kesesuaian mutu (1-5)": by.get("fit", ""), "Berat cherry (kg)": rm.get("weight_kg", ""), "Total biaya (Rp)": cost.get("total", ""),
+                     "Metode keputusan akhir": rs.get("final") or rs.get("best") or "", "Status persetujuan": rs.get("approval", ""), "Status data": r.get("validation_status", "")})
+    return pd.DataFrame(data).to_csv(index=False).encode("utf-8-sig")
 
 
 # ------------------------------------------------------------------ gaya
@@ -433,6 +511,10 @@ def page_input():
         sec("06", "Waktu dan Tahapan Proses")
         a, b, c = st.columns(3); fermh = a.number_input("Fermentasi (jam)", 0., 10000., 0.); dryd = b.number_input("Pengeringan (hari)", 0., 365., 0.); washh = c.number_input("Pencucian (jam)", 0., 10000., 0.)
         a, b = st.columns(2); hull = a.number_input("Hulling (jam)", 0., 10000., 0.); sortt = b.number_input("Sortasi (jam)", 0., 10000., 0.)
+        sec("07", "Data Buyer")
+        a, b = st.columns(2); buyer_name = a.text_input("Nama buyer"); buyer_code = b.text_input("Kode pembayaran / pesanan buyer")
+        buyer_fit = st.select_slider("Kesesuaian mutu dengan permintaan buyer (1–5)", [1, 2, 3, 4, 5], value=3)
+        actual = st.checkbox("Data ini adalah data aktual (bukan simulasi)")
         sec("", "Skor alternatif TOPSIS (1–5)")
         st.caption("Skor diisi berdasarkan penilaian yang disepakati dengan Pak Asep. Belum otomatis diturunkan dari data operasional.")
         scores = {}
@@ -446,7 +528,8 @@ def page_input():
         else:
             total = labor + water + energy + other
             row = {"batch_code": code.strip(), "date": str(received), "note": note, "status": "Diproses",
-                   "created_at": datetime.now(timezone.utc).isoformat(), "validation_status": "Simulasi / belum divalidasi",
+                   "created_at": datetime.now(timezone.utc).isoformat(), "validation_status": "Data aktual" if actual else "Simulasi / belum divalidasi",
+                   "buyer": {"name": buyer_name.strip(), "code": buyer_code.strip(), "fit": buyer_fit},
                    "operations": {"weather": {"condition": wc, "temperature": temp, "humidity": hum, "rainfall": rain, "forecast_rain": forecast},
                                   "raw_material": {"ripeness": ripe, "weight_kg": kg, "mucilage": muc, "uniformity": uniform, "physical": physical},
                                   "quality": {"moisture": moisture, "defect": defect, "cupping": cupping, "flavor": flavor},
@@ -514,7 +597,8 @@ def page_decision():
             if sel > 0 and st.button("Simpan sebagai rekomendasi batch"):
                 update_batch(rows[sel - 1], {"result": {"best": ranking[0]["Alternatif"], "ci": ranking[0]["Ci"], "ranking": ranking,
                                                         "weights": st.session_state["weights"], "cr": st.session_state["cr"],
-                                                        "final": ranking[0]["Alternatif"], "approval": APPROVALS[0]}})
+                                                        "final": ranking[0]["Alternatif"], "approval": APPROVALS[0],
+                                                        "ahp": {f"{i}{j}": float(M[i, j]) for i, j in [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)]}}})
                 st.success("Rekomendasi tersimpan. Buka Hasil & Riwayat untuk persetujuan Pak Asep.")
 
 
@@ -522,11 +606,33 @@ def page_history():
     head("RIWAYAT", "Hasil & Riwayat Batch", "Tinjau rekomendasi sistem dan catat keputusan akhir Pak Asep.")
     if not rows:
         empty("Belum ada batch.")
+    else:
+        with card("export"):
+            ctitle("Unduh data", "Excel SPK diisi otomatis dari keputusan Pak Asep; kode buyer diunduh sebagai CSV.")
+            tpl = open(TEMPLATE_XLSX, "rb").read() if os.path.exists(TEMPLATE_XLSX) else None
+            if tpl is None:
+                up = st.file_uploader("Template Excel SPK tidak ditemukan di folder aplikasi. Unggah SPK_MATIM_Coffee_AHP_TOPSIS.xlsx", type="xlsx")
+                tpl = up.getvalue() if up else None
+            withres = [r for r in rows if r.get("result")]
+            if withres:
+                withres.sort(key=lambda r: (r["result"].get("approval") != APPROVALS[1]))
+                labels = [f"{r['batch_code']} · {r.get('date')} · {r['result'].get('approval', APPROVALS[0])}" for r in withres]
+                pick = st.selectbox("Batch sumber keputusan untuk Excel", labels)
+                if tpl:
+                    st.download_button("Unduh Excel SPK (terisi keputusan Pak Asep)", build_excel(tpl, rows, withres[labels.index(pick)]),
+                                       file_name=f"SPK_MATIM_Coffee_{today():%Y%m%d}.xlsx",
+                                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary")
+            else:
+                st.caption("Excel bisa diunduh setelah ada rekomendasi tersimpan (Analisis Keputusan → Simpan sebagai rekomendasi batch).")
+            st.download_button("Unduh kode pembayaran buyer (CSV)", buyer_csv(rows), file_name=f"kode_buyer_{today():%Y%m%d}.csv", mime="text/csv")
     for i, r in enumerate(rows):
         res = r.get("result") or {}
         with card(f"hist{i}"):
             ctitle(f"{r.get('batch_code')} · {r.get('date')}", str(r.get("validation_status", "")))
             st.write(r.get("note") or "Tanpa catatan.")
+            by = r.get("buyer") or {}
+            if by.get("name") or by.get("code"):
+                H(f'<div class="rec">Buyer: {E(by.get("name") or "—")} · Kode: {E(by.get("code") or "—")} · Kesesuaian {E(by.get("fit", "—"))}/5</div>')
             if res:
                 H(f'<div class="rec">Rekomendasi sistem: {E(res.get("best"))} · Ci {num(res.get("ci", 0), 4)}</div>')
                 cur_final = res.get("final", res.get("best"))
